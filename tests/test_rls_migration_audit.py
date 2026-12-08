@@ -447,7 +447,7 @@ def test_multi_path_lexicographic_order_iterator_rules_empty_dir_and_quoted_igno
     assert main(["--path", str(empty_dir)], out=io.StringIO(), err=err_empty) == 2
     assert "no .sql migration files found" in err_empty.getvalue()
 
-    # Quoted case-sensitive --ignore-tables preserves case on CLI
+    # Quoted case-sensitive --ignore-tables preserves case on CLI and across container types
     quoted_sql = tmp_path / "quoted.sql"
     quoted_sql.write_text('CREATE TABLE "AuditLog" (id int);\n', encoding="utf-8")
     assert (
@@ -456,3 +456,30 @@ def test_multi_path_lexicographic_order_iterator_rules_empty_dir_and_quoted_igno
         )
         == 0
     )
+    assert (
+        audit_sql_sources(
+            [("q.sql", 'CREATE TABLE "AuditLog" (id int);\n')],
+            ignore_tables=frozenset({'"AuditLog"'}),
+        ).passed
+        is True
+    )
+
+
+def test_set_local_search_path_resets_on_commit_and_quoted_into_alias_ignored() -> None:
+    sql = """\
+CREATE TABLE public.orders (id int);
+ALTER TABLE public.orders ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;
+CREATE TABLE app.orders (id int);
+ALTER TABLE app.orders ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;
+
+BEGIN;
+SET LOCAL search_path TO app;
+COMMIT;
+
+ALTER TABLE orders DISABLE ROW LEVEL SECURITY;
+ALTER TABLE app.orders ENABLE ROW LEVEL SECURITY;
+
+SELECT 1 AS "INTO phantom label";
+"""
+    report = audit_sql_sources([("tx.sql", sql)])
+    assert [(f.rule_id, f.target) for f in report.findings] == [("rls01", "orders")]

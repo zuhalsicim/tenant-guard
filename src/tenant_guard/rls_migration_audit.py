@@ -53,11 +53,15 @@ _IDENT_PART_RE = re.compile(_IDENT_PART)
 _DOLLAR_TAG_RE = re.compile(r"\$(?:[^\W\d]\w*)?\$")
 
 _SET_SESSION_SEARCH_PATH_RE = re.compile(
-    r"^SET\s+(?:(?:LOCAL|SESSION)\s+)?search_path\s*(?:=|TO)\s*(?P<value>.+)$",
+    r"^SET\s+(?:(?P<scope>LOCAL|SESSION)\s+)?search_path\s*(?:=|TO)\s*(?P<value>.+)$",
     re.IGNORECASE | re.DOTALL,
 )
 _RESET_SESSION_SEARCH_PATH_RE = re.compile(
     r'^RESET\s+(?:"search_path"(?=\s|$)|(?:search_path|ALL)\b)',
+    re.IGNORECASE,
+)
+_TX_END_RE = re.compile(
+    r"^(?:COMMIT|ROLLBACK|END)(?:\s+(?:WORK|TRANSACTION))?(?:\s+AND\s+(?:NO\s+)?CHAIN)?$",
     re.IGNORECASE,
 )
 
@@ -70,8 +74,8 @@ _SELECT_INTO_RE = re.compile(
     r"^SELECT\b",
     re.IGNORECASE,
 )
-_SELECT_INTO_CLAUSE_RE = re.compile(
-    rf"\bINTO\s+(?:(?:GLOBAL|LOCAL)\s+)?(?:(?P<temp>TEMPORARY|TEMP)\s+|UNLOGGED\s+)?"
+_SELECT_INTO_AFTER_RE = re.compile(
+    rf"^\s+(?:(?:GLOBAL|LOCAL)\s+)?(?:(?P<temp>TEMPORARY|TEMP)\s+|UNLOGGED\s+)?"
     rf"(?:TABLE\s+)?(?P<name>{_QUALIFIED_IDENT})(?=\s|$)",
     re.IGNORECASE | re.DOTALL,
 )
@@ -566,35 +570,36 @@ def _normalize_routine_arg_types(params: str) -> tuple[str, ...]:
     return tuple(sig)
 
 
-def _strip_parenthesized(text: str) -> str:
-    """Replace parenthesized groups with spaces so top-level clauses can be matched."""
-    out: list[str] = []
+def _find_select_into_target(text: str) -> tuple[bool, str] | None:
+    """Locate a top-level ``INTO [TEMP|UNLOGGED] [TABLE] target`` outside parens and double quotes."""
     depth = 0
-    in_double = False
     i = 0
     n = len(text)
     while i < n:
         ch = text[i]
         if ch == '"':
-            if in_double and i + 1 < n and text[i + 1] == '"':
-                if depth == 0:
-                    out.append('""')
-                i += 2
-                continue
-            in_double = not in_double
-            if depth == 0:
-                out.append(ch)
-        elif not in_double and ch == "(":
+            _, i, _ = _consume_double_quoted(text, i)
+            continue
+        if ch == "(":
             depth += 1
-            out.append(" ")
-        elif not in_double and ch == ")":
+            i += 1
+            continue
+        if ch == ")":
             if depth > 0:
                 depth -= 1
-            out.append(" ")
-        elif depth == 0:
-            out.append(ch)
+            i += 1
+            continue
+        if (
+            depth == 0
+            and (i == 0 or not _is_ident_char(text[i - 1]))
+            and text[i : i + 4].upper() == "INTO"
+            and (i + 4 == n or not _is_ident_char(text[i + 4]))
+        ):
+            match = _SELECT_INTO_AFTER_RE.match(text[i + 4 :])
+            if match is not None:
+                return bool(match.group("temp")), match.group("name")
         i += 1
-    return "".join(out)
+    return None
 
 
 def parse_rules(raw: str) -> tuple[str, ...]:
@@ -613,10 +618,11 @@ def parse_rules(raw: str) -> tuple[str, ...]:
     return ordered
 
 
-def parse_ignore_tables(raw: str) -> frozenset[str]:
-    """Parse a comma-separated list of table names to ignore in rls01 and rls02."""
+def parse_ignore_tables(raw: str | Iterable[str]) -> frozenset[str]:
+    """Normalize a comma-separated string or iterable of table names to ignore in rls01 and rls02."""
+    items = raw.split(",") if isinstance(raw, str) else raw
     entries: set[str] = set()
-    for item in raw.split(","):
+    for item in items:
         token = item.strip()
         if not token:
             continue
@@ -663,11 +669,16 @@ class _MigrationTracker:
 
     def __init__(self, ignore_tables: frozenset[str]) -> None:
         self.ignore_tables = ignore_tables
-        self.default_schema = "public"
+        self.session_schema = "public"
+        self.local_schema: str | None = None
         self.tables: dict[tuple[str, str], _TableState] = {}
         self.policies: dict[tuple[tuple[str, str], str], _PolicyState] = {}
         self.routines: dict[tuple[str, tuple[str, str], tuple[str, ...]], _RoutineState] = {}
         self.role_findings: list[Finding] = []
+
+    @property
+    def default_schema(self) -> str:
+        return self.local_schema if self.local_schema is not None else self.session_schema
 
     def process_statement(self, stmt: Statement) -> None:
         text = stmt.text
@@ -682,26 +693,34 @@ class _MigrationTracker:
         self._handle_role_ddl(stmt, text)
 
     def _handle_session_ddl(self, text: str) -> bool:
+        if _TX_END_RE.match(text.strip()) is not None:
+            self.local_schema = None
+            return True
         if _RESET_SESSION_SEARCH_PATH_RE.match(text) is not None:
-            self.default_schema = "public"
+            self.session_schema = "public"
+            self.local_schema = None
             return True
         set_match = _SET_SESSION_SEARCH_PATH_RE.match(text)
         if set_match is None:
             return False
+        is_local = (set_match.group("scope") or "").upper() == "LOCAL"
         raw_value = set_match.group("value").strip()
-        if raw_value.upper() == "DEFAULT":
-            self.default_schema = "public"
-            return True
-        for entry in _split_top_level_commas(raw_value):
-            ident_match = _IDENT_PART_RE.search(entry)
-            if ident_match is None:
-                continue
-            schema = _normalize_ident(ident_match.group(0))
-            if schema == "$user":
-                continue
-            self.default_schema = schema
-            return True
-        self.default_schema = "public"
+        resolved_schema = "public"
+        if raw_value.upper() != "DEFAULT":
+            for entry in _split_top_level_commas(raw_value):
+                ident_match = _IDENT_PART_RE.search(entry)
+                if ident_match is None:
+                    continue
+                schema = _normalize_ident(ident_match.group(0))
+                if schema == "$user":
+                    continue
+                resolved_schema = schema
+                break
+        if is_local:
+            self.local_schema = resolved_schema
+        else:
+            self.session_schema = resolved_schema
+            self.local_schema = None
         return True
 
     def _rekey_table(self, old_key: tuple[str, str], new_key: tuple[str, str]) -> None:
@@ -747,12 +766,12 @@ class _MigrationTracker:
             return True
 
         if _SELECT_INTO_RE.match(text) is not None:
-            top_level = _strip_parenthesized(text)
-            into_match = _SELECT_INTO_CLAUSE_RE.search(top_level)
-            if into_match is not None:
-                if into_match.group("temp"):
+            into_target = _find_select_into_target(text)
+            if into_target is not None:
+                is_temp, raw_name = into_target
+                if is_temp:
                     return True
-                key = _parse_qualified_name(into_match.group("name"), default_schema=self.default_schema)
+                key = _parse_qualified_name(raw_name, default_schema=self.default_schema)
                 self._record_table_creation(key, stmt, if_not_exists=False)
                 return True
 
@@ -1048,11 +1067,7 @@ def audit_sql_sources(
     """Audit an ordered sequence of ``(label, sql_text)`` migration sources."""
     requested_rules = set(rules)
     active_rules = tuple(rule for rule in ALL_RULES if rule in requested_rules)
-    normalized_ignore = (
-        ignore_tables
-        if isinstance(ignore_tables, frozenset)
-        else parse_ignore_tables(",".join(ignore_tables))
-    )
+    normalized_ignore = parse_ignore_tables(ignore_tables)
     tracker = _MigrationTracker(ignore_tables=normalized_ignore)
     for label, sql_text in sources:
         for stmt in split_sql_statements(sql_text, filename=label):
@@ -1255,7 +1270,7 @@ def main(argv: Sequence[str] | None = None, *, out: TextIO | None = None, err: T
         print(f"error: {exc}", file=stderr)
         return 2
 
-    ignore_tables = parse_ignore_tables(args.ignore_tables)
+    ignore_tables = tuple(item.strip() for item in args.ignore_tables.split(",") if item.strip())
 
     if args.demo:
         secure_report = audit_sql_sources(

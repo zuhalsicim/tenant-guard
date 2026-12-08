@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tenant-guard"
-version = "0.1.0"
+version = "1.0.1"
 description = "Multi-tenancy and OIDC auth for FastAPI: JWKS-validated tokens, RBAC, an automatic SQLAlchemy tenant filter backed by PostgreSQL row-level security, and per-tenant rate limits."
 readme = "README.md"
 requires-python = ">=3.12"

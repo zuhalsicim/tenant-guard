@@ -60,8 +60,16 @@ _RESET_SESSION_SEARCH_PATH_RE = re.compile(
     r'^RESET\s+(?:"search_path"(?=\s|$)|(?:search_path|ALL)\b)',
     re.IGNORECASE,
 )
-_TX_END_RE = re.compile(
-    r"^(?:COMMIT|ROLLBACK|END)(?:\s+(?:WORK|TRANSACTION))?(?:\s+AND\s+(?:NO\s+)?CHAIN)?$",
+_TX_BEGIN_RE = re.compile(
+    r"^(?:BEGIN(?:\s+(?:WORK|TRANSACTION))?|START\s+TRANSACTION)\b",
+    re.IGNORECASE,
+)
+_TX_COMMIT_RE = re.compile(
+    r"^(?:COMMIT|END)(?:\s+(?:WORK|TRANSACTION))?(?:\s+AND\s+(?:NO\s+)?CHAIN)?$",
+    re.IGNORECASE,
+)
+_TX_ROLLBACK_RE = re.compile(
+    r"^(?:ROLLBACK|ABORT)(?:\s+(?:WORK|TRANSACTION))?(?:\s+AND\s+(?:NO\s+)?CHAIN)?$",
     re.IGNORECASE,
 )
 
@@ -206,6 +214,7 @@ class Statement:
     file: str
     line: int
     text: str
+    string_literals: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -303,27 +312,32 @@ def _consume_block_comment(sql: str, start: int) -> tuple[int, int]:
     return i, newlines
 
 
-def _consume_single_quoted(sql: str, quote_pos: int, escape_mode: bool) -> tuple[int, int]:
-    """Consume a single-quoted string starting at the opening quote; return (new_index, newlines)."""
+def _consume_single_quoted(sql: str, quote_pos: int, escape_mode: bool) -> tuple[str, int, int]:
+    """Consume a single-quoted string starting at the opening quote; return (value, new_index, newlines)."""
     n = len(sql)
     i = quote_pos + 1
     newlines = 0
+    chars: list[str] = []
     while i < n:
         ch = sql[i]
         if escape_mode and ch == "\\" and i + 1 < n:
-            if sql[i + 1] == "\n":
+            nxt = sql[i + 1]
+            if nxt == "\n":
                 newlines += 1
+            chars.append(nxt)
             i += 2
             continue
         if ch == "'":
             if i + 1 < n and sql[i + 1] == "'":
+                chars.append("'")
                 i += 2
                 continue
-            return i + 1, newlines
+            return "".join(chars), i + 1, newlines
         if ch == "\n":
             newlines += 1
+        chars.append(ch)
         i += 1
-    return n, newlines
+    return "".join(chars), n, newlines
 
 
 def _consume_double_quoted(sql: str, start: int) -> tuple[str, int, int]:
@@ -354,10 +368,10 @@ def _consume_dollar_quoted(sql: str, start: int, tag: str) -> tuple[int, int]:
     return end + len(tag), newlines
 
 
-def _consume_quoted_or_comment(sql: str, i: int) -> tuple[str, int, int, bool] | None:
+def _consume_quoted_or_comment(sql: str, i: int) -> tuple[str, int, int, bool, str | None] | None:
     """Match comment or quoted token at index ``i``.
 
-    Returns ``(emitted_text, next_index, newline_count, starts_statement)`` or ``None``.
+    Returns ``(emitted_text, next_index, newline_count, starts_statement, string_value)`` or ``None``.
     """
     n = len(sql)
     ch = sql[i]
@@ -365,32 +379,32 @@ def _consume_quoted_or_comment(sql: str, i: int) -> tuple[str, int, int, bool] |
 
     if two == "--":
         nl = sql.find("\n", i + 2)
-        return " ", n if nl == -1 else nl, 0, False
+        return " ", n if nl == -1 else nl, 0, False, None
 
     if two == "/*":
         next_i, nl_count = _consume_block_comment(sql, i)
-        return " " + "\n" * nl_count, next_i, nl_count, False
+        return " " + "\n" * nl_count, next_i, nl_count, False, None
 
     is_escape_str = (
         ch in ("e", "E") and i + 1 < n and sql[i + 1] == "'" and (i == 0 or not _is_ident_char(sql[i - 1]))
     )
     if is_escape_str:
-        next_i, nl_count = _consume_single_quoted(sql, i + 1, escape_mode=True)
-        return "''" + "\n" * nl_count, next_i, nl_count, True
+        str_val, next_i, nl_count = _consume_single_quoted(sql, i + 1, escape_mode=True)
+        return "''" + "\n" * nl_count, next_i, nl_count, True, str_val
 
     if ch == "'":
-        next_i, nl_count = _consume_single_quoted(sql, i, escape_mode=False)
-        return "''" + "\n" * nl_count, next_i, nl_count, True
+        str_val, next_i, nl_count = _consume_single_quoted(sql, i, escape_mode=False)
+        return "''" + "\n" * nl_count, next_i, nl_count, True, str_val
 
     if ch == '"':
         ident_text, next_i, nl_count = _consume_double_quoted(sql, i)
-        return ident_text, next_i, nl_count, True
+        return ident_text, next_i, nl_count, True, None
 
     if ch == "$" and (i == 0 or not _is_ident_char(sql[i - 1])):
         tag_match = _DOLLAR_TAG_RE.match(sql, i)
         if tag_match is not None:
             next_i, nl_count = _consume_dollar_quoted(sql, i, tag_match.group(0))
-            return "$$$$" + "\n" * nl_count, next_i, nl_count, True
+            return "$$$$" + "\n" * nl_count, next_i, nl_count, True, None
 
     return None
 
@@ -404,6 +418,7 @@ def split_sql_statements(sql: str, filename: str = "<sql>") -> list[Statement]:
     """
     statements: list[Statement] = []
     buf: list[str] = []
+    literals: list[str] = []
     stmt_line: int | None = None
     line = 1
     i = 0
@@ -413,16 +428,26 @@ def split_sql_statements(sql: str, filename: str = "<sql>") -> list[Statement]:
         nonlocal stmt_line
         text = "".join(buf).strip()
         if text:
-            statements.append(Statement(file=filename, line=stmt_line or line, text=text))
+            statements.append(
+                Statement(
+                    file=filename,
+                    line=stmt_line or line,
+                    text=text,
+                    string_literals=tuple(literals),
+                )
+            )
         buf.clear()
+        literals.clear()
         stmt_line = None
 
     while i < n:
         token = _consume_quoted_or_comment(sql, i)
         if token is not None:
-            emitted, i, nl_count, starts_stmt = token
+            emitted, i, nl_count, starts_stmt, str_val = token
             if starts_stmt and stmt_line is None:
                 stmt_line = line
+            if str_val is not None:
+                literals.append(str_val)
             buf.append(emitted)
             line += nl_count
             continue
@@ -671,6 +696,7 @@ class _MigrationTracker:
         self.ignore_tables = ignore_tables
         self.session_schema = "public"
         self.local_schema: str | None = None
+        self.tx_saved_session_schema: str | None = None
         self.tables: dict[tuple[str, str], _TableState] = {}
         self.policies: dict[tuple[tuple[str, str], str], _PolicyState] = {}
         self.routines: dict[tuple[str, tuple[str, str], tuple[str, ...]], _RoutineState] = {}
@@ -682,7 +708,7 @@ class _MigrationTracker:
 
     def process_statement(self, stmt: Statement) -> None:
         text = stmt.text
-        if self._handle_session_ddl(text):
+        if self._handle_session_ddl(stmt, text):
             return
         if self._handle_table_ddl(stmt, text):
             return
@@ -692,9 +718,41 @@ class _MigrationTracker:
             return
         self._handle_role_ddl(stmt, text)
 
-    def _handle_session_ddl(self, text: str) -> bool:
-        if _TX_END_RE.match(text.strip()) is not None:
+    def _extract_search_path_schema(self, raw_value: str, literals: tuple[str, ...]) -> str:
+        if raw_value.upper() == "DEFAULT":
+            return "public"
+        lit_idx = 0
+        for entry in _split_top_level_commas(raw_value):
+            trimmed = entry.strip()
+            if trimmed == "''" and lit_idx < len(literals):
+                schema = literals[lit_idx].strip()
+                lit_idx += 1
+                if schema and schema != "$user":
+                    return schema
+                continue
+            ident_match = _IDENT_PART_RE.search(trimmed)
+            if ident_match is None:
+                continue
+            schema = _normalize_ident(ident_match.group(0))
+            if schema != "$user":
+                return schema
+        return "public"
+
+    def _handle_session_ddl(self, stmt: Statement, text: str) -> bool:
+        stripped = text.strip()
+        if _TX_BEGIN_RE.match(stripped) is not None:
+            if self.tx_saved_session_schema is None:
+                self.tx_saved_session_schema = self.session_schema
+            return True
+        if _TX_COMMIT_RE.match(stripped) is not None:
             self.local_schema = None
+            self.tx_saved_session_schema = None
+            return True
+        if _TX_ROLLBACK_RE.match(stripped) is not None:
+            if self.tx_saved_session_schema is not None:
+                self.session_schema = self.tx_saved_session_schema
+            self.local_schema = None
+            self.tx_saved_session_schema = None
             return True
         if _RESET_SESSION_SEARCH_PATH_RE.match(text) is not None:
             self.session_schema = "public"
@@ -704,18 +762,10 @@ class _MigrationTracker:
         if set_match is None:
             return False
         is_local = (set_match.group("scope") or "").upper() == "LOCAL"
-        raw_value = set_match.group("value").strip()
-        resolved_schema = "public"
-        if raw_value.upper() != "DEFAULT":
-            for entry in _split_top_level_commas(raw_value):
-                ident_match = _IDENT_PART_RE.search(entry)
-                if ident_match is None:
-                    continue
-                schema = _normalize_ident(ident_match.group(0))
-                if schema == "$user":
-                    continue
-                resolved_schema = schema
-                break
+        resolved_schema = self._extract_search_path_schema(
+            set_match.group("value").strip(),
+            stmt.string_literals,
+        )
         if is_local:
             self.local_schema = resolved_schema
         else:

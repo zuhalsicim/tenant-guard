@@ -483,3 +483,25 @@ SELECT 1 AS "INTO phantom label";
 """
     report = audit_sql_sources([("tx.sql", sql)])
     assert [(f.rule_id, f.target) for f in report.findings] == [("rls01", "orders")]
+
+
+def test_rollback_restores_session_search_path_and_quoted_search_path_values() -> None:
+    sql = """\
+CREATE TABLE public.orders (id int);
+ALTER TABLE public.orders ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;
+CREATE TABLE app.orders (id int);
+ALTER TABLE app.orders ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;
+
+BEGIN;
+SET search_path TO app;
+ROLLBACK;
+
+ALTER TABLE orders DISABLE ROW LEVEL SECURITY;
+ALTER TABLE app.orders ENABLE ROW LEVEL SECURITY;
+
+SET search_path = '$user', 'app';
+CREATE TABLE invoices (id int);
+ALTER TABLE app.invoices ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;
+"""
+    report = audit_sql_sources([("tx_rollback.sql", sql)])
+    assert [(f.rule_id, f.target) for f in report.findings] == [("rls01", "orders")]

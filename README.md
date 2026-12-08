@@ -207,6 +207,37 @@ Models opt in with the `TenantScoped` mixin; `enable_rls_ddl("projects")` return
 LEVEL SECURITY` / `CREATE POLICY` statements, and `app_role_ddl(...)` an application role without
 `SUPERUSER` or `BYPASSRLS`.
 
+## Postgres RLS Migration Guard
+
+`tenant-guard` also ships a standalone, stdlib-only SQL migration auditor (`pg-rls-audit`) and GitHub Action (`action.yml`) that checks PostgreSQL migration files before they reach production.
+
+| Rule | What it checks |
+|---|---|
+| `rls01` | Application tables created without `ENABLE ROW LEVEL SECURITY`, or explicit `DISABLE ROW LEVEL SECURITY` |
+| `rls02` | Tables missing `FORCE ROW LEVEL SECURITY`, or explicit `NO FORCE ROW LEVEL SECURITY` (otherwise table owners bypass policies) |
+| `rls03` | Write-capable `CREATE POLICY` (`FOR ALL`, `FOR INSERT`, `FOR UPDATE`, or omitted `FOR`) missing `WITH CHECK (...)` |
+| `rls04` | `SECURITY DEFINER` functions or procedures missing a `SET search_path` clause |
+| `rls05` | `CREATE` or `ALTER ROLE` / `USER` statements granting `BYPASSRLS` or `SUPERUSER` |
+
+Run it from the command line:
+
+```bash
+pg-rls-audit --path migrations/
+pg-rls-audit --demo
+python3 -I src/tenant_guard/rls_migration_audit.py --path migrations/ --rules rls01,rls02,rls03
+```
+
+Use it in GitHub Actions without installing any Python packages:
+
+```yaml
+- name: Audit PostgreSQL RLS migrations
+  uses: zuhalsicim/tenant-guard@v1
+  with:
+    path: db/migrations
+    rules: all
+    fail-on-finding: "true"
+```
+
 ## Layout
 
 <details>
@@ -219,6 +250,8 @@ LEVEL SECURITY` / `CREATE POLICY` statements, and `app_role_ddl(...)` an applica
 | `src/tenant_guard/tenancy/` | `TenantScoped`, the session events (filter, flush guard, `SET LOCAL`), RLS DDL |
 | `src/tenant_guard/ratelimit.py` | Redis token bucket |
 | `src/tenant_guard/dependencies.py` | FastAPI dependencies and error responses (RFC 6750 challenges) |
+| `src/tenant_guard/rls_migration_audit.py` | stdlib-only PostgreSQL RLS migration auditor (`pg-rls-audit`) |
+| `action.yml` | composite GitHub Action for Postgres RLS Migration Guard |
 | `src/tenant_guard/testing.py` | in-process OIDC issuer for tests (JWKS, token endpoint, introspection, rotation) |
 | `src/inference_gateway/` | the example gateway, fake upstream, migrations, metrics, tracing |
 | `keycloak/` | realm imports (users in two tenants, service accounts, short-lived and wrong-audience clients) |

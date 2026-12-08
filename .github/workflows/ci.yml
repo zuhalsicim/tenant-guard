@@ -219,3 +219,112 @@ jobs:
           kubectl logs deployment/inference-gateway --tail=100 || true
           kubectl logs deployment/keycloak --tail=60 || true
           kubectl logs job/inference-gateway-migrate --tail=60 || true
+
+  action-dogfood:
+    name: Action Dogfood
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Create SQL migration fixtures
+        run: |
+          set -euo pipefail
+          mkdir -p .tmp-rls-dogfood
+          cat <<'EOF' > .tmp-rls-dogfood/hardened.sql
+          CREATE TABLE usage_records (
+            id uuid PRIMARY KEY,
+            tenant_id text NOT NULL
+          );
+          ALTER TABLE usage_records ENABLE ROW LEVEL SECURITY;
+          ALTER TABLE usage_records FORCE ROW LEVEL SECURITY;
+          CREATE POLICY tenant_isolation ON usage_records
+            FOR ALL
+            USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))
+            WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''));
+          CREATE OR REPLACE FUNCTION get_tenant()
+          RETURNS text
+          LANGUAGE sql
+          SECURITY DEFINER
+          SET search_path = pg_catalog, public
+          AS $$
+            SELECT NULLIF(current_setting('app.tenant_id', true), '');
+          $$;
+          CREATE ROLE app_runtime LOGIN NOSUPERUSER NOBYPASSRLS;
+          EOF
+
+          cat <<'EOF' > .tmp-rls-dogfood/vulnerable.sql
+          CREATE TABLE invoices (
+            id uuid PRIMARY KEY,
+            tenant_id text NOT NULL
+          );
+          CREATE POLICY invoices_policy ON invoices
+            USING (tenant_id = current_setting('app.tenant_id', true));
+          CREATE FUNCTION count_invoices()
+          RETURNS bigint
+          LANGUAGE sql
+          SECURITY DEFINER
+          AS $$
+            SELECT count(*) FROM invoices;
+          $$;
+          CREATE ROLE reporting_role LOGIN BYPASSRLS;
+          EOF
+
+      - name: Run action on hardened migration
+        id: clean
+        uses: ./ # zizmor: ignore[self-repository]
+        with:
+          path: .tmp-rls-dogfood/hardened.sql
+
+      - name: Run action on vulnerable migration (warn-only)
+        id: warn
+        uses: ./ # zizmor: ignore[self-repository]
+        with:
+          path: .tmp-rls-dogfood/vulnerable.sql
+          fail-on-finding: "false"
+
+      - name: Run action on vulnerable migration (strict fail)
+        id: strict
+        continue-on-error: true
+        uses: ./ # zizmor: ignore[self-repository]
+        with:
+          path: .tmp-rls-dogfood/vulnerable.sql
+          fail-on-finding: "true"
+
+      - name: Run action with rule filter (rls04,rls05)
+        id: filtered
+        uses: ./ # zizmor: ignore[self-repository]
+        with:
+          path: .tmp-rls-dogfood/vulnerable.sql
+          rules: "rls04,rls05"
+          fail-on-finding: "false"
+
+      - name: Verify action outputs and outcomes
+        env:
+          CLEAN_PASSED: ${{ steps.clean.outputs.passed }}
+          CLEAN_STATUS: ${{ steps.clean.outputs.status }}
+          CLEAN_COUNT: ${{ steps.clean.outputs.finding_count }}
+          WARN_PASSED: ${{ steps.warn.outputs.passed }}
+          WARN_STATUS: ${{ steps.warn.outputs.status }}
+          WARN_COUNT: ${{ steps.warn.outputs.finding_count }}
+          STRICT_OUTCOME: ${{ steps.strict.outcome }}
+          STRICT_PASSED: ${{ steps.strict.outputs.passed }}
+          STRICT_COUNT: ${{ steps.strict.outputs.finding_count }}
+          FILTERED_PASSED: ${{ steps.filtered.outputs.passed }}
+          FILTERED_COUNT: ${{ steps.filtered.outputs.finding_count }}
+        run: |
+          set -euo pipefail
+          test "$CLEAN_PASSED" = "true"
+          test "$CLEAN_STATUS" = "pass"
+          test "$CLEAN_COUNT" = "0"
+          test "$WARN_PASSED" = "false"
+          test "$WARN_STATUS" = "fail"
+          test "$WARN_COUNT" = "5"
+          test "$STRICT_OUTCOME" = "failure"
+          test "$STRICT_PASSED" = "false"
+          test "$STRICT_COUNT" = "5"
+          test "$FILTERED_PASSED" = "false"
+          test "$FILTERED_COUNT" = "2"
+          rm -rf .tmp-rls-dogfood

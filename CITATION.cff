@@ -1,6 +1,8 @@
 cff-version: 1.2.0
 message: "If you use tenant-guard, please cite it as below."
 type: software
+version: "1.1.0"
+date-released: "2026-12-08"
 title: "tenant-guard: dual-layer PostgreSQL RLS and Keycloak OIDC isolation for multi-tenant LLM APIs"
 abstract: >-
   Multi-tenant FastAPI and OpenAI-compatible inference gateway combining SQLAlchemy ORM query

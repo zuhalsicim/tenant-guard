@@ -1,0 +1,91 @@
+name: "Postgres RLS Migration Guard"
+author: "Zuhal Karadavut (ZuhalSicim)"
+description: "Audit PostgreSQL SQL migrations for missing RLS, FORCE RLS, WITH CHECK clauses, search_path locks, and BYPASSRLS roles."
+branding:
+  icon: "lock"
+  color: "blue"
+
+inputs:
+  path:
+    description: "SQL migration file or directory to audit."
+    required: true
+  rules:
+    description: "Comma-separated rule IDs (rls01..rls05) or 'all'."
+    required: false
+    default: "all"
+  ignore-tables:
+    description: "Comma-separated table names excluded from rls01 and rls02."
+    required: false
+    default: "alembic_version,schema_migrations,flyway_schema_history,spatial_ref_sys"
+  fail-on-finding:
+    description: "Fail the workflow step when findings are detected ('true' or 'false')."
+    required: false
+    default: "true"
+
+outputs:
+  status:
+    description: "Audit outcome: 'pass' or 'fail'."
+    value: ${{ steps.audit.outputs.status }}
+  passed:
+    description: "Boolean string ('true' or 'false') indicating whether zero findings were reported."
+    value: ${{ steps.audit.outputs.passed }}
+  files_scanned:
+    description: "Number of SQL migration files scanned."
+    value: ${{ steps.audit.outputs.files_scanned }}
+  tables_checked:
+    description: "Number of non-ignored tables checked."
+    value: ${{ steps.audit.outputs.tables_checked }}
+  finding_count:
+    description: "Total number of findings reported."
+    value: ${{ steps.audit.outputs.finding_count }}
+  summary:
+    description: "Single-line summary of the migration audit."
+    value: ${{ steps.audit.outputs.summary }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Audit PostgreSQL migrations
+      id: audit
+      shell: bash
+      env:
+        TG_ACTION_PATH: ${{ github.action_path }}
+        TG_INPUT_PATH: ${{ inputs.path }}
+        TG_INPUT_RULES: ${{ inputs.rules }}
+        TG_INPUT_IGNORE_TABLES: ${{ inputs.ignore-tables }}
+        TG_INPUT_FAIL_ON_FINDING: ${{ inputs.fail-on-finding }}
+      run: |
+        set -euo pipefail
+        if [ -z "$TG_INPUT_PATH" ]; then
+          echo "error: input 'path' must not be empty" >&2
+          exit 2
+        fi
+
+        args=(
+          "--path" "$TG_INPUT_PATH"
+          "--rules" "$TG_INPUT_RULES"
+          "--ignore-tables" "$TG_INPUT_IGNORE_TABLES"
+        )
+
+        fail_flag=$(printf '%s' "$TG_INPUT_FAIL_ON_FINDING" | tr '[:upper:]' '[:lower:]')
+        case "$fail_flag" in
+          true|1|yes)
+            args+=("--fail-on-finding")
+            ;;
+          false|0|no)
+            args+=("--warn-only")
+            ;;
+          *)
+            echo "error: fail-on-finding must be 'true' or 'false' (got '$TG_INPUT_FAIL_ON_FINDING')" >&2
+            exit 2
+            ;;
+        esac
+
+        if [ -n "${GITHUB_OUTPUT:-}" ]; then
+          args+=("--github-output" "$GITHUB_OUTPUT")
+        fi
+        if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          args+=("--github-step-summary" "$GITHUB_STEP_SUMMARY")
+        fi
+
+        python3 -I "$TG_ACTION_PATH/src/tenant_guard/rls_migration_audit.py" "${args[@]}"

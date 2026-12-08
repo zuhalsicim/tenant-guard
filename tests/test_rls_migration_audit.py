@@ -357,12 +357,12 @@ def test_cli_error_paths(tmp_path: Path) -> None:
 
 
 def test_isolated_stdlib_only_execution(tmp_path: Path) -> None:
-    """Running via `python -I` proves zero third-party or package imports at runtime."""
+    """Running via `python -I -S` proves zero third-party or site-package imports at runtime."""
     clean_sql = tmp_path / "001_clean.sql"
     clean_sql.write_text(DEMO_SECURE_SQL, encoding="utf-8")
 
     proc = subprocess.run(  # noqa: S603
-        [sys.executable, "-I", str(SCRIPT_PATH), "--path", str(clean_sql), "--json"],
+        [sys.executable, "-I", "-S", str(SCRIPT_PATH), "--path", str(clean_sql), "--json"],
         capture_output=True,
         text=True,
         check=False,
@@ -371,3 +371,88 @@ def test_isolated_stdlib_only_execution(tmp_path: Path) -> None:
     payload = json.loads(proc.stdout)
     assert payload["passed"] is True
     assert payload["finding_count"] == 0
+
+
+def test_unicode_identifiers_dollar_in_ident_and_select_into() -> None:
+    sql = """\
+SELECT 1 AS net$usd$;
+CREATE TABLE órdenes (id int);
+SELECT 1 INTO TABLE daily_totals;
+SELECT 1 INTO TEMP TABLE scratch_totals;
+"""
+    report = audit_sql_sources([("unicode.sql", sql)])
+    found = {(f.rule_id, f.target) for f in report.findings}
+    assert found == {
+        ("rls01", "órdenes"),
+        ("rls02", "órdenes"),
+        ("rls01", "daily_totals"),
+        ("rls02", "daily_totals"),
+    }
+
+
+def test_search_path_set_schema_policy_rename_and_routine_identity() -> None:
+    sql = """\
+SET search_path TO app, public;
+CREATE TABLE app.orders (id int);
+ALTER TABLE orders ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;
+CREATE POLICY p ON orders FOR UPDATE USING (true);
+ALTER POLICY p ON orders RENAME TO p_current;
+ALTER POLICY p_current ON app.orders WITH CHECK (true);
+
+RESET search_path;
+CREATE TABLE moved_tbl (id int);
+ALTER TABLE moved_tbl SET SCHEMA app;
+ALTER TABLE app.moved_tbl ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;
+
+CREATE FUNCTION calc_fee(amount integer) RETURNS integer LANGUAGE sql
+SECURITY DEFINER SET search_path = pg_catalog AS $$ SELECT amount; $$;
+ALTER FUNCTION calc_fee(int) RESET "search_path";
+
+ALTER TABLE IF EXISTS fresh_tbl ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;
+CREATE TABLE fresh_tbl (id int);
+"""
+    report = audit_sql_sources([("advanced.sql", sql)])
+    found = {(f.rule_id, f.target) for f in report.findings}
+    assert found == {
+        ("rls04", "calc_fee"),
+        ("rls01", "fresh_tbl"),
+        ("rls02", "fresh_tbl"),
+    }
+
+
+def test_multi_path_lexicographic_order_iterator_rules_empty_dir_and_quoted_ignore(tmp_path: Path) -> None:
+    f1 = tmp_path / "001_create.sql"
+    f2 = tmp_path / "002_harden.sql"
+    f1.write_text(
+        "CREATE TABLE items (id int);\nALTER TABLE items DISABLE ROW LEVEL SECURITY;\n", encoding="utf-8"
+    )
+    f2.write_text(
+        "ALTER TABLE items ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;\n",
+        encoding="utf-8",
+    )
+
+    # Pass out of order: lexicographic replay must still run 001 before 002
+    report = audit_paths([f2, f1])
+    assert report.passed is True
+
+    # Iterator rules must not be exhausted during filtering
+    vuln_iter = audit_sql_sources([("v.sql", DEMO_VULNERABLE_SQL)], rules=iter(("rls05",)))
+    assert vuln_iter.rules == ("rls05",)
+    assert [f.rule_id for f in vuln_iter.findings] == ["rls05"]
+
+    # Empty directory fails cleanly instead of silently passing
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    err_empty = io.StringIO()
+    assert main(["--path", str(empty_dir)], out=io.StringIO(), err=err_empty) == 2
+    assert "no .sql migration files found" in err_empty.getvalue()
+
+    # Quoted case-sensitive --ignore-tables preserves case on CLI
+    quoted_sql = tmp_path / "quoted.sql"
+    quoted_sql.write_text('CREATE TABLE "AuditLog" (id int);\n', encoding="utf-8")
+    assert (
+        main(
+            ["--path", str(quoted_sql), "--ignore-tables", '"AuditLog"'], out=io.StringIO(), err=io.StringIO()
+        )
+        == 0
+    )

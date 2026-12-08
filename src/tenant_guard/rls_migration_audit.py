@@ -47,14 +47,32 @@ RULE_TITLES: dict[str, str] = {
     "rls05": "Forbid BYPASSRLS and SUPERUSER role grants",
 }
 
-_IDENT_PART = r'(?:"(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_$]*)'
+_IDENT_PART = r'(?:"(?:""|[^"])+"|[^\W\d][\w$]*)'
 _QUALIFIED_IDENT = rf"(?:{_IDENT_PART}\s*\.\s*)?{_IDENT_PART}"
 _IDENT_PART_RE = re.compile(_IDENT_PART)
-_DOLLAR_TAG_RE = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
+_DOLLAR_TAG_RE = re.compile(r"\$(?:[^\W\d]\w*)?\$")
+
+_SET_SESSION_SEARCH_PATH_RE = re.compile(
+    r"^SET\s+(?:(?:LOCAL|SESSION)\s+)?search_path\s*(?:=|TO)\s*(?P<value>.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
+_RESET_SESSION_SEARCH_PATH_RE = re.compile(
+    r'^RESET\s+(?:"search_path"(?=\s|$)|(?:search_path|ALL)\b)',
+    re.IGNORECASE,
+)
 
 _CREATE_TABLE_RE = re.compile(
     rf"^CREATE\s+(?:(?:GLOBAL|LOCAL)\s+)?(?:(?P<temp>TEMPORARY|TEMP)\s+|UNLOGGED\s+)?"
-    rf"TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?P<name>{_QUALIFIED_IDENT})(?=\s|\(|$)",
+    rf"TABLE\s+(?P<if_not_exists>IF\s+NOT\s+EXISTS\s+)?(?P<name>{_QUALIFIED_IDENT})(?=\s|\(|$)",
+    re.IGNORECASE | re.DOTALL,
+)
+_SELECT_INTO_RE = re.compile(
+    r"^SELECT\b",
+    re.IGNORECASE,
+)
+_SELECT_INTO_CLAUSE_RE = re.compile(
+    rf"\bINTO\s+(?:(?:GLOBAL|LOCAL)\s+)?(?:(?P<temp>TEMPORARY|TEMP)\s+|UNLOGGED\s+)?"
+    rf"(?:TABLE\s+)?(?P<name>{_QUALIFIED_IDENT})(?=\s|$)",
     re.IGNORECASE | re.DOTALL,
 )
 _DROP_TABLE_RE = re.compile(
@@ -65,8 +83,12 @@ _ALTER_TABLE_RE = re.compile(
     rf"^ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(?P<name>{_QUALIFIED_IDENT})\s+(?P<rest>.+)$",
     re.IGNORECASE | re.DOTALL,
 )
-_RENAME_TABLE_RE = re.compile(
+_RENAME_TO_RE = re.compile(
     rf"^RENAME\s+TO\s+(?P<new_name>{_IDENT_PART})(?=\s|$)",
+    re.IGNORECASE | re.DOTALL,
+)
+_SET_SCHEMA_RE = re.compile(
+    rf"^SET\s+SCHEMA\s+(?P<new_schema>{_IDENT_PART})(?=\s|$)",
     re.IGNORECASE | re.DOTALL,
 )
 _RLS_ACTION_RE = re.compile(
@@ -111,7 +133,7 @@ _SET_SEARCH_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 _RESET_SEARCH_PATH_RE = re.compile(
-    r'\bRESET\s+(?:"search_path"|search_path|ALL)\b',
+    r'\bRESET\s+(?:"search_path"(?=\s|$)|(?:search_path|ALL)\b)',
     re.IGNORECASE,
 )
 
@@ -360,7 +382,7 @@ def _consume_quoted_or_comment(sql: str, i: int) -> tuple[str, int, int, bool] |
         ident_text, next_i, nl_count = _consume_double_quoted(sql, i)
         return ident_text, next_i, nl_count, True
 
-    if ch == "$":
+    if ch == "$" and (i == 0 or not _is_ident_char(sql[i - 1])):
         tag_match = _DOLLAR_TAG_RE.match(sql, i)
         if tag_match is not None:
             next_i, nl_count = _consume_dollar_quoted(sql, i, tag_match.group(0))
@@ -424,11 +446,11 @@ def _normalize_ident(raw: str) -> str:
     return token.lower()
 
 
-def _parse_qualified_name(raw: str) -> tuple[str, str]:
+def _parse_qualified_name(raw: str, *, default_schema: str = "public") -> tuple[str, str]:
     parts = [_normalize_ident(part) for part in _IDENT_PART_RE.findall(raw)]
     if len(parts) >= 2:
         return parts[-2], parts[-1]
-    return "public", parts[0]
+    return default_schema, parts[0]
 
 
 def _format_table_name(key: tuple[str, str]) -> str:
@@ -463,6 +485,7 @@ def _extract_balanced_parens(text: str, open_idx: int) -> tuple[str, str]:
 def _split_top_level_commas(text: str) -> list[str]:
     parts: list[str] = []
     start = 0
+    depth = 0
     in_double = False
     i = 0
     n = len(text)
@@ -473,14 +496,105 @@ def _split_top_level_commas(text: str) -> list[str]:
                 i += 2
                 continue
             in_double = not in_double
-        elif not in_double and ch == ",":
-            parts.append(text[start:i].strip())
-            start = i + 1
+        elif not in_double:
+            if ch == "(":
+                depth += 1
+            elif ch == ")" and depth > 0:
+                depth -= 1
+            elif ch == "," and depth == 0:
+                parts.append(text[start:i].strip())
+                start = i + 1
         i += 1
     tail = text[start:].strip()
     if tail:
         parts.append(tail)
     return parts
+
+
+_TYPE_ALIASES: dict[str, str] = {
+    "int": "integer",
+    "int4": "integer",
+    "int2": "smallint",
+    "int8": "bigint",
+    "bool": "boolean",
+    "float4": "real",
+    "float8": "double precision",
+    "varchar": "character varying",
+    "char": "character",
+    "decimal": "numeric",
+    "timestamptz": "timestamp with time zone",
+    "timetz": "time with time zone",
+}
+
+_MULTIWORD_TYPE_STARTS: frozenset[str] = frozenset(
+    {"double", "character", "bit", "time", "timestamp", "interval", "unsigned"}
+)
+
+
+def _normalize_routine_arg_types(params: str) -> tuple[str, ...]:
+    """Extract canonical PostgreSQL input-argument type signature for routine identity."""
+    sig: list[str] = []
+    for raw_param in _split_top_level_commas(params):
+        item = raw_param.strip()
+        if not item:
+            continue
+        # Remove DEFAULT / '=' default expressions
+        item = re.split(r"\bDEFAULT\b|=", item, maxsplit=1, flags=re.IGNORECASE)[0].strip()
+        mode_match = re.match(r"^(INOUT|IN|OUT|VARIADIC)\s+", item, re.IGNORECASE)
+        if mode_match is not None:
+            mode = mode_match.group(1).upper()
+            if mode == "OUT":
+                continue
+            item = item[mode_match.end() :].strip()
+        # Strip optional parameter name before the type name
+        tokens = item.split()
+        if (
+            len(tokens) >= 2
+            and tokens[0].lower() not in _MULTIWORD_TYPE_STARTS
+            and "." not in tokens[0]
+            and not tokens[1].startswith("(")
+        ):
+            tokens = tokens[1:]
+        type_str = " ".join(tokens).lower()
+        # Strip type modifiers like varchar(32) or numeric(10, 2)
+        type_str = re.sub(r"\([^)]*\)", "", type_str).strip()
+        # Preserve array suffix []
+        is_array = type_str.endswith("[]")
+        base = type_str[:-2].strip() if is_array else type_str
+        base = _TYPE_ALIASES.get(base, base)
+        sig.append(f"{base}[]" if is_array else base)
+    return tuple(sig)
+
+
+def _strip_parenthesized(text: str) -> str:
+    """Replace parenthesized groups with spaces so top-level clauses can be matched."""
+    out: list[str] = []
+    depth = 0
+    in_double = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == '"':
+            if in_double and i + 1 < n and text[i + 1] == '"':
+                if depth == 0:
+                    out.append('""')
+                i += 2
+                continue
+            in_double = not in_double
+            if depth == 0:
+                out.append(ch)
+        elif not in_double and ch == "(":
+            depth += 1
+            out.append(" ")
+        elif not in_double and ch == ")":
+            if depth > 0:
+                depth -= 1
+            out.append(" ")
+        elif depth == 0:
+            out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def parse_rules(raw: str) -> tuple[str, ...]:
@@ -520,7 +634,7 @@ def _is_ignored_table(key: tuple[str, str], ignore_tables: frozenset[str]) -> bo
 
 
 def collect_sql_files(paths: Sequence[Path]) -> list[Path]:
-    """Resolve file and directory paths into a deterministic sorted list of SQL files."""
+    """Resolve file and directory paths into a deterministic lexicographically sorted list of SQL files."""
     resolved: list[Path] = []
     seen: set[Path] = set()
     for path in paths:
@@ -541,7 +655,7 @@ def collect_sql_files(paths: Sequence[Path]) -> list[Path]:
                 if key not in seen:
                     seen.add(key)
                     resolved.append(child)
-    return resolved
+    return sorted(resolved, key=lambda p: p.as_posix())
 
 
 class _MigrationTracker:
@@ -549,13 +663,16 @@ class _MigrationTracker:
 
     def __init__(self, ignore_tables: frozenset[str]) -> None:
         self.ignore_tables = ignore_tables
+        self.default_schema = "public"
         self.tables: dict[tuple[str, str], _TableState] = {}
         self.policies: dict[tuple[tuple[str, str], str], _PolicyState] = {}
-        self.routines: dict[tuple[str, tuple[str, str], str], _RoutineState] = {}
+        self.routines: dict[tuple[str, tuple[str, str], tuple[str, ...]], _RoutineState] = {}
         self.role_findings: list[Finding] = []
 
     def process_statement(self, stmt: Statement) -> None:
         text = stmt.text
+        if self._handle_session_ddl(text):
+            return
         if self._handle_table_ddl(stmt, text):
             return
         if self._handle_policy_ddl(stmt, text):
@@ -564,17 +681,80 @@ class _MigrationTracker:
             return
         self._handle_role_ddl(stmt, text)
 
+    def _handle_session_ddl(self, text: str) -> bool:
+        if _RESET_SESSION_SEARCH_PATH_RE.match(text) is not None:
+            self.default_schema = "public"
+            return True
+        set_match = _SET_SESSION_SEARCH_PATH_RE.match(text)
+        if set_match is None:
+            return False
+        raw_value = set_match.group("value").strip()
+        if raw_value.upper() == "DEFAULT":
+            self.default_schema = "public"
+            return True
+        for entry in _split_top_level_commas(raw_value):
+            ident_match = _IDENT_PART_RE.search(entry)
+            if ident_match is None:
+                continue
+            schema = _normalize_ident(ident_match.group(0))
+            if schema == "$user":
+                continue
+            self.default_schema = schema
+            return True
+        self.default_schema = "public"
+        return True
+
+    def _rekey_table(self, old_key: tuple[str, str], new_key: tuple[str, str]) -> None:
+        if old_key not in self.tables:
+            return
+        self.tables[new_key] = self.tables.pop(old_key)
+        for pol_key in [k for k in self.policies if k[0] == old_key]:
+            pol = self.policies.pop(pol_key)
+            pol.table_key = new_key
+            self.policies[(new_key, pol.policy_name)] = pol
+
+    def _record_table_creation(
+        self,
+        key: tuple[str, str],
+        stmt: Statement,
+        *,
+        if_not_exists: bool,
+    ) -> None:
+        if if_not_exists and key in self.tables:
+            existing = self.tables[key]
+            if not existing.created:
+                existing.created = True
+                existing.created_file = stmt.file
+                existing.created_line = stmt.line
+            return
+        self.tables[key] = _TableState(
+            created=True,
+            created_file=stmt.file,
+            created_line=stmt.line,
+        )
+
     def _handle_table_ddl(self, stmt: Statement, text: str) -> bool:
         create_match = _CREATE_TABLE_RE.match(text)
         if create_match is not None:
             if create_match.group("temp"):
                 return True
-            key = _parse_qualified_name(create_match.group("name"))
-            state = self.tables.setdefault(key, _TableState())
-            state.created = True
-            state.created_file = stmt.file
-            state.created_line = stmt.line
+            key = _parse_qualified_name(create_match.group("name"), default_schema=self.default_schema)
+            self._record_table_creation(
+                key,
+                stmt,
+                if_not_exists=bool(create_match.group("if_not_exists")),
+            )
             return True
+
+        if _SELECT_INTO_RE.match(text) is not None:
+            top_level = _strip_parenthesized(text)
+            into_match = _SELECT_INTO_CLAUSE_RE.search(top_level)
+            if into_match is not None:
+                if into_match.group("temp"):
+                    return True
+                key = _parse_qualified_name(into_match.group("name"), default_schema=self.default_schema)
+                self._record_table_creation(key, stmt, if_not_exists=False)
+                return True
 
         drop_match = _DROP_TABLE_RE.match(text)
         if drop_match is not None:
@@ -582,7 +762,7 @@ class _MigrationTracker:
             for item in _split_top_level_commas(rest):
                 if not item:
                     continue
-                key = _parse_qualified_name(item)
+                key = _parse_qualified_name(item, default_schema=self.default_schema)
                 self.tables.pop(key, None)
                 for pol_key in [k for k in self.policies if k[0] == key]:
                     self.policies.pop(pol_key, None)
@@ -591,7 +771,7 @@ class _MigrationTracker:
         alter_match = _ALTER_TABLE_RE.match(text)
         if alter_match is not None:
             self._handle_alter_table(
-                _parse_qualified_name(alter_match.group("name")),
+                _parse_qualified_name(alter_match.group("name"), default_schema=self.default_schema),
                 alter_match.group("rest"),
                 stmt,
             )
@@ -599,14 +779,14 @@ class _MigrationTracker:
         return False
 
     def _handle_alter_table(self, key: tuple[str, str], rest: str, stmt: Statement) -> None:
-        rename_match = _RENAME_TABLE_RE.match(rest)
-        if rename_match is not None and key in self.tables:
-            new_key = (key[0], _normalize_ident(rename_match.group("new_name")))
-            self.tables[new_key] = self.tables.pop(key)
-            for pol_key in [k for k in self.policies if k[0] == key]:
-                pol = self.policies.pop(pol_key)
-                pol.table_key = new_key
-                self.policies[(new_key, pol.policy_name)] = pol
+        rename_match = _RENAME_TO_RE.match(rest)
+        if rename_match is not None:
+            self._rekey_table(key, (key[0], _normalize_ident(rename_match.group("new_name"))))
+            return
+
+        schema_match = _SET_SCHEMA_RE.match(rest)
+        if schema_match is not None:
+            self._rekey_table(key, (_normalize_ident(schema_match.group("new_schema")), key[1]))
             return
 
         actions = list(_RLS_ACTION_RE.finditer(rest))
@@ -638,7 +818,7 @@ class _MigrationTracker:
         create_match = _CREATE_POLICY_RE.match(text)
         if create_match is not None:
             policy_name = _normalize_ident(create_match.group("policy"))
-            table_key = _parse_qualified_name(create_match.group("table"))
+            table_key = _parse_qualified_name(create_match.group("table"), default_schema=self.default_schema)
             rest = create_match.group("rest")
             header = _POLICY_CLAUSE_SPLIT_RE.split(rest, maxsplit=1)[0]
             for_match = _POLICY_FOR_RE.search(header)
@@ -657,16 +837,24 @@ class _MigrationTracker:
         alter_match = _ALTER_POLICY_RE.match(text)
         if alter_match is not None:
             policy_name = _normalize_ident(alter_match.group("policy"))
-            table_key = _parse_qualified_name(alter_match.group("table"))
+            table_key = _parse_qualified_name(alter_match.group("table"), default_schema=self.default_schema)
+            rest = alter_match.group("rest").strip()
             existing = self.policies.get((table_key, policy_name))
-            if existing is not None and _WITH_CHECK_RE.search(alter_match.group("rest")) is not None:
-                existing.has_with_check = True
+            if existing is not None:
+                rename_match = _RENAME_TO_RE.match(rest)
+                if rename_match is not None:
+                    new_name = _normalize_ident(rename_match.group("new_name"))
+                    self.policies.pop((table_key, policy_name), None)
+                    existing.policy_name = new_name
+                    self.policies[(table_key, new_name)] = existing
+                elif _WITH_CHECK_RE.search(rest) is not None:
+                    existing.has_with_check = True
             return True
 
         drop_match = _DROP_POLICY_RE.match(text)
         if drop_match is not None:
             policy_name = _normalize_ident(drop_match.group("policy"))
-            table_key = _parse_qualified_name(drop_match.group("table"))
+            table_key = _parse_qualified_name(drop_match.group("table"), default_schema=self.default_schema)
             self.policies.pop((table_key, policy_name), None)
             return True
         return False
@@ -675,9 +863,9 @@ class _MigrationTracker:
         create_match = _CREATE_ROUTINE_RE.match(text)
         if create_match is not None:
             kind = create_match.group("kind").upper()
-            key = _parse_qualified_name(create_match.group("name"))
+            key = _parse_qualified_name(create_match.group("name"), default_schema=self.default_schema)
             params, remainder = _extract_balanced_parens(text, create_match.end() - 1)
-            arg_sig = " ".join(params.lower().split())
+            arg_sig = _normalize_routine_arg_types(params)
             self.routines[(kind, key, arg_sig)] = _RoutineState(
                 kind=kind,
                 display_name=_format_table_name(key),
@@ -691,9 +879,9 @@ class _MigrationTracker:
         alter_match = _ALTER_ROUTINE_RE.match(text)
         if alter_match is not None:
             kind = alter_match.group("kind").upper()
-            key = _parse_qualified_name(alter_match.group("name"))
+            key = _parse_qualified_name(alter_match.group("name"), default_schema=self.default_schema)
             params, remainder = _extract_balanced_parens(text, alter_match.end() - 1)
-            arg_sig = " ".join(params.lower().split())
+            arg_sig = _normalize_routine_arg_types(params)
             routine = self.routines.get((kind, key, arg_sig))
             if routine is not None:
                 if _SECURITY_INVOKER_RE.search(remainder) is not None:
@@ -709,9 +897,9 @@ class _MigrationTracker:
         drop_match = _DROP_ROUTINE_RE.match(text)
         if drop_match is not None:
             kind = drop_match.group("kind").upper()
-            key = _parse_qualified_name(drop_match.group("name"))
+            key = _parse_qualified_name(drop_match.group("name"), default_schema=self.default_schema)
             params, _ = _extract_balanced_parens(text, drop_match.end() - 1)
-            arg_sig = " ".join(params.lower().split())
+            arg_sig = _normalize_routine_arg_types(params)
             self.routines.pop((kind, key, arg_sig), None)
             return True
         return False
@@ -858,8 +1046,13 @@ def audit_sql_sources(
     ignore_tables: Iterable[str] = DEFAULT_IGNORE_TABLES,
 ) -> AuditReport:
     """Audit an ordered sequence of ``(label, sql_text)`` migration sources."""
-    active_rules = tuple(rule for rule in ALL_RULES if rule in set(rules))
-    normalized_ignore = parse_ignore_tables(",".join(ignore_tables))
+    requested_rules = set(rules)
+    active_rules = tuple(rule for rule in ALL_RULES if rule in requested_rules)
+    normalized_ignore = (
+        ignore_tables
+        if isinstance(ignore_tables, frozenset)
+        else parse_ignore_tables(",".join(ignore_tables))
+    )
     tracker = _MigrationTracker(ignore_tables=normalized_ignore)
     for label, sql_text in sources:
         for stmt in split_sql_statements(sql_text, filename=label):
@@ -893,6 +1086,8 @@ def audit_paths(
 ) -> AuditReport:
     """Audit one or more SQL files or directories sorted lexicographically."""
     files = collect_sql_files(paths)
+    if not files:
+        raise FileNotFoundError("no .sql migration files found in the provided path(s)")
     sources = [(file.as_posix(), file.read_text(encoding="utf-8")) for file in files]
     return audit_sql_sources(sources, rules=rules, ignore_tables=ignore_tables)
 

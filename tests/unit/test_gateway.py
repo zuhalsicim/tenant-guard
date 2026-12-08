@@ -183,10 +183,35 @@ async def test_metrics_and_health(stack: LocalStack) -> None:
     ready = await client.get("/readyz")
     assert ready.status_code == 200, ready.text
     text = (await client.get("/metrics")).text
-    assert 'gateway_tokens_total{kind="prompt",model="fake-small",tenant="acme"} 4.0' in text
+    assert 'gateway_tokens_total{kind="prompt",model="fake-small"} 4.0' in text
+    assert 'gateway_tokens_total{kind="completion",model="fake-small"} 5.0' in text
+    assert "tenant=" not in text
+    assert "acme" not in text
     assert 'gateway_auth_rejections_total{reason="missing_token"} 1.0' in text
     assert 'route="/v1/chat/completions"' in text
     assert "/v1/usage/{record_id}" not in text or 'route="/v1/usage/{record_id}"' in text
+
+
+async def test_metrics_does_not_expose_per_tenant_totals(stack: LocalStack) -> None:
+    await stack.client(stack.token("acme", "member")).post("/v1/chat/completions", json=CHAT)
+    await stack.client(stack.token("globex", "member")).post(
+        "/v1/chat/completions",
+        json={"model": "fake-small", "messages": [{"role": "user", "content": "one two"}]},
+    )
+
+    unauth = await stack.client().get("/metrics")
+    assert unauth.status_code == 200
+    body = unauth.text
+    assert "tenant=" not in body
+    assert "acme" not in body
+    assert "globex" not in body
+    assert 'gateway_tokens_total{kind="prompt",model="fake-small"} 6.0' in body
+    assert 'gateway_tokens_total{kind="completion",model="fake-small"} 8.0' in body
+
+    acme_summary = (await stack.client(stack.token("acme", "viewer")).get("/v1/usage/summary")).json()
+    globex_summary = (await stack.client(stack.token("globex", "viewer")).get("/v1/usage/summary")).json()
+    assert acme_summary["data"][0]["prompt_tokens"] == 4
+    assert globex_summary["data"][0]["prompt_tokens"] == 2
 
 
 async def test_tracing_tags_spans_with_tenant(tmp_path: Path) -> None:

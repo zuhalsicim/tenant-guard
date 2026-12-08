@@ -56,8 +56,8 @@ Multi-tenancy and OIDC auth for FastAPI services, and an OpenAI-compatible infer
   tenant's data.
 - **Rate limits:** per-tenant token bucket in Redis, one atomic Lua script, shared by all replicas.
 - **Example service:** `POST /v1/chat/completions` (streaming too) forwarded to an upstream with a
-  client-credentials token, tokens metered per tenant in PostgreSQL, `/metrics` for Prometheus,
-  OpenTelemetry tracing (OTLP, off by default).
+  client-credentials token, tokens metered per tenant in PostgreSQL, `/metrics` for Prometheus (aggregate
+  counters only, with no tenant labels), OpenTelemetry tracing (OTLP, off by default).
 - **Deploy:** Dockerfile, Helm chart, Argo CD Application (GitOps), CI that deploys it on kind and sends
   real Keycloak-authenticated requests.
 
@@ -284,6 +284,9 @@ The chart reads secrets it does not create (`inference-gateway-db`, `-db-owner`,
   used.
 - **JWKS refresh is rate-limited.** An unknown `kid` triggers at most one refresh per 10 s, so random kids
   cannot flood Keycloak; a short Keycloak outage is bridged by the cached keys for up to an hour.
+- **No tenant labels on `/metrics`.** The Prometheus endpoint is unauthenticated for cluster scraping, so
+  `gateway_tokens_total` aggregates by model and kind only. Per-tenant token totals are served only from
+  PostgreSQL `usage_records` behind authentication, RBAC, and row-level security.
 - **Rate limiter fails open.** It protects capacity, not data; auth and tenancy are the security boundary.
 
 ## Limits

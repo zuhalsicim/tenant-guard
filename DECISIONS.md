@@ -20,6 +20,10 @@ At `after_begin`, `TenantSession` executes `SELECT set_config('app.tenant_id', :
 
 On `POST /v1/chat/completions`, FastAPI resolves `require("inference:invoke")` before `rate_limit()` so callers lacking permission receive `403` without draining their tenant's Redis Lua token bucket. The handler does not inject `TenantDB` across the upstream HTTP call or SSE stream: it opens a short-lived `tenant_session` only after `upstream.complete()` returns, or inside a 5-second shielded `anyio.move_on_after(5.0)` finalizer when `relay()` closes (even on client disconnect), preventing slow LLM generations from exhausting the PostgreSQL connection pool. Rejected: holding a request-scoped `AsyncSession` open for the duration of token streaming.
 
+### Aggregate-only Prometheus token counters (no `tenant` label on `/metrics`)
+
+`GET /metrics` is an unauthenticated scrape endpoint wired into Kubernetes pod annotations and the chart's optional `ServiceMonitor`. Because it runs outside OIDC authentication and PostgreSQL row-level security, `gateway_tokens_total` carries only `model` and `kind` labels and never a `tenant` label. Per-tenant token totals remain confined to `usage_records` behind `TenantDB` and RLS. Rejected: keeping `tenant` as a Prometheus label on `/metrics`, which exposed every tenant's metered token totals without authentication.
+
 ## Checks and CI
 
 ### pre-commit runs the checks

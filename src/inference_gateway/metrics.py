@@ -28,11 +28,12 @@ class Metrics:
             buckets=(0.002, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60),
         )
         self.inflight = Gauge("gateway_inflight_requests", "Requests being served", registry=self.registry)
-        # Tenant ids are bounded (one per customer organisation), so they are safe as a label.
+        # Never label Prometheus metrics with tenant ids: /metrics is an unauthenticated scrape
+        # endpoint, so per-tenant token totals belong only in PostgreSQL usage_records behind RLS.
         self.tokens = Counter(
             "gateway_tokens_total",
-            "Tokens metered per tenant",
-            ["tenant", "model", "kind"],
+            "Tokens metered across the gateway",
+            ["model", "kind"],
             registry=self.registry,
         )
         self.auth_rejections = Counter(

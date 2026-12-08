@@ -56,9 +56,10 @@ answers 401. It is an `httpx.Auth`, so it plugs into any `httpx.AsyncClient`.
 /v1/models`, usage endpoints (`/v1/usage`, `/summary`, get, annotate, delete), `/metrics`, `/healthz`,
 `/readyz`. Usage records land in PostgreSQL under the caller's tenant.
 
-**Observability.** Prometheus metrics (requests by route template, latency histogram, tokens per tenant
-and model, refusals by reason, upstream errors) and OpenTelemetry traces with `tenant.id` on the request
-span. Tracing is off unless `GATEWAY_OTEL_ENABLED=true`; spans then go over OTLP/HTTP to a collector.
+**Observability.** Prometheus metrics (requests by route template, latency histogram, aggregate tokens by
+model and kind with no tenant label on the unauthenticated `/metrics` endpoint, refusals by reason, upstream
+errors) and OpenTelemetry traces with `tenant.id` on the request span. Tracing is off unless
+`GATEWAY_OTEL_ENABLED=true`; spans then go over OTLP/HTTP to a collector.
 
 **Deployment.** A Dockerfile (non-root user, one image for gateway, migration and fake upstream), a Helm
 chart (Keycloak URL, secret references, probes, resources, a migration Job as a pre-install hook, PDB,
@@ -130,7 +131,8 @@ old one passive, check both tokens are accepted, delete the old key, check the o
    and `X-Tenant-ID: acme`, taken from the token. Whatever `X-Tenant-ID` Alice sent is ignored.
 6. **Meter.** The response's `usage` (prompt and completion tokens) becomes a row in `usage_records`. The
    session runs `set_config('app.tenant_id', 'acme', true)`, the flush stamps `tenant_id = 'acme'`, RLS's
-   `WITH CHECK` would refuse any other value. Prometheus counts the tokens for acme.
+   `WITH CHECK` would refuse any other value. Prometheus increments the aggregate token counter by model and
+   kind (never labelled by tenant, so unauthenticated `/metrics` scrapes do not expose per-tenant totals).
 7. **Respond.** The upstream's JSON goes back unchanged, plus `X-Request-ID` and the rate-limit headers.
 
 For `stream: true` the gateway relays the server-sent events chunk by chunk, always asks the upstream for

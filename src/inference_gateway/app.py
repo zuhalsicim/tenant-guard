@@ -154,8 +154,8 @@ def _meter(
     streamed: bool,
     estimated: bool,
 ) -> UsageRecord:
-    gw.metrics.tokens.labels(principal.tenant_id or "-", model, "prompt").inc(usage.prompt_tokens)
-    gw.metrics.tokens.labels(principal.tenant_id or "-", model, "completion").inc(usage.completion_tokens)
+    gw.metrics.tokens.labels(model, "prompt").inc(usage.prompt_tokens)
+    gw.metrics.tokens.labels(model, "completion").inc(usage.completion_tokens)
     return UsageRecord(
         request_id=request_id,
         subject=principal.subject,

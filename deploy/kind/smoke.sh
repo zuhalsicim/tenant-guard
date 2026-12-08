@@ -49,5 +49,10 @@ test "$(curl -sf -H "Authorization: Bearer $ALICE" localhost:8000/v1/usage | jq 
 test "$(curl -sf -H "Authorization: Bearer $BOB" localhost:8000/v1/usage | jq '.data | length')" = 0
 
 echo "--- metrics"
-curl -sf localhost:8000/metrics | grep '^gateway_tokens_total'
+METRICS=$(curl -sf localhost:8000/metrics)
+printf '%s\n' "$METRICS" | grep '^gateway_tokens_total'
+if printf '%s\n' "$METRICS" | grep -q 'tenant='; then
+  echo "unexpected tenant label in /metrics" >&2
+  exit 1
+fi
 echo "kind smoke test passed"

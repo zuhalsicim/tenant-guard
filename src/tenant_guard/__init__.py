@@ -33,7 +33,7 @@ from tenant_guard.ratelimit import BucketConfig, RateDecision, TokenBucketLimite
 from tenant_guard.rbac import RolePermissions
 from tenant_guard.tenancy import TenantScoped, system_session, tenant_session, tenant_sessionmaker
 
-__version__ = "1.0.1"
+__version__ = "1.1.0"
 
 __all__ = [
     "AuthenticationError",

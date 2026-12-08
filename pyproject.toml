@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tenant-guard"
-version = "1.0.1"
+version = "1.1.0"
 description = "Multi-tenancy and OIDC auth for FastAPI: JWKS-validated tokens, RBAC, an automatic SQLAlchemy tenant filter backed by PostgreSQL row-level security, and per-tenant rate limits."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -51,6 +51,9 @@ dev = [
     "pre-commit>=4.7",
     "coverage>=7.18",
 ]
+
+[project.scripts]
+pg-rls-audit = "tenant_guard.rls_migration_audit:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/tenant_guard", "src/inference_gateway"]

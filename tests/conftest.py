@@ -44,7 +44,13 @@ def make_validator(
     issuer: LocalIssuer, idp_client: httpx.AsyncClient, policy: TokenPolicy, clock: ManualClock
 ) -> Callable[..., TokenValidator]:
     def make(**jwks_options: float) -> TokenValidator:
-        jwks = JWKSCache(issuer.jwks_url, http_client=idp_client, clock=clock, **jwks_options)
+        jwks = JWKSCache(
+            issuer.jwks_url,
+            http_client=idp_client,
+            owns_client=False,
+            clock=clock,
+            **jwks_options,
+        )
         return TokenValidator(policy, jwks)
 
     return make

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from typing import Any
 
 import httpx
 import pytest
@@ -119,6 +120,28 @@ async def test_discovery(issuer: LocalIssuer, policy: TokenPolicy, idp_client: h
     validator = await TokenValidator.from_discovery(policy, http_client=idp_client)
     assert validator.jwks.jwks_url == issuer.jwks_url
     assert (await validator.validate(issuer.token())).subject == "user-1"
+    await validator.jwks.aclose()
+    assert not idp_client.is_closed
+
+
+async def test_discovery_closes_the_client_it_created(
+    issuer: LocalIssuer, policy: TokenPolicy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    created: list[httpx.AsyncClient] = []
+    real_client = httpx.AsyncClient
+
+    def tracking_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        kwargs.setdefault("transport", issuer.transport())
+        client: httpx.AsyncClient = real_client(*args, **kwargs)
+        created.append(client)
+        return client
+
+    monkeypatch.setattr("tenant_guard.auth.tokens.httpx.AsyncClient", tracking_client)
+    validator = await TokenValidator.from_discovery(policy)
+    assert len(created) == 1
+    assert not created[0].is_closed
+    await validator.jwks.aclose()
+    assert created[0].is_closed
 
 
 async def test_discovery_rejects_issuer_mismatch(issuer: LocalIssuer, policy: TokenPolicy) -> None:

@@ -53,6 +53,7 @@ class JWKSCache:
         jwks_url: str,
         *,
         http_client: httpx.AsyncClient | None = None,
+        owns_client: bool = False,
         ttl: float = 300.0,
         min_refresh_interval: float = 10.0,
         stale_if_error: float = 3600.0,
@@ -60,8 +61,14 @@ class JWKSCache:
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.jwks_url = jwks_url
-        self._client = http_client or httpx.AsyncClient(timeout=timeout)
-        self._owns_client = http_client is None
+        # A client constructed here is always closed by aclose. A client handed
+        # in is closed only when the caller transferred ownership.
+        if http_client is None:
+            self._client = httpx.AsyncClient(timeout=timeout)
+            self._owns_client = True
+        else:
+            self._client = http_client
+            self._owns_client = owns_client
         self.ttl = ttl
         self.min_refresh_interval = min_refresh_interval
         self.stale_if_error = stale_if_error

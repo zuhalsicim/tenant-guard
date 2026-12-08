@@ -114,20 +114,37 @@ class TokenValidator:
         introspection: TokenIntrospector | None = None,
         **jwks_options: Any,
     ) -> TokenValidator:
-        """Find the JWKS URL from ``{issuer}/.well-known/openid-configuration``."""
-        client = http_client or httpx.AsyncClient(timeout=5.0)
-        response = await client.get(policy.issuer.rstrip("/") + "/.well-known/openid-configuration")
-        response.raise_for_status()
-        metadata = response.json()
-        if metadata.get("issuer") != policy.issuer:
-            raise ValueError(
-                f"discovery document names issuer {metadata.get('issuer')!r}, not {policy.issuer!r}"
+        """Find the JWKS URL from ``{issuer}/.well-known/openid-configuration``.
+
+        A client created here is owned by the cache, so ``jwks.aclose`` closes it.
+        A client the caller passed stays the caller's to close.
+        """
+        created_client = http_client is None
+        client = httpx.AsyncClient(timeout=5.0) if http_client is None else http_client
+        handed_off = False
+        try:
+            response = await client.get(policy.issuer.rstrip("/") + "/.well-known/openid-configuration")
+            response.raise_for_status()
+            metadata = response.json()
+            if metadata.get("issuer") != policy.issuer:
+                raise ValueError(
+                    f"discovery document names issuer {metadata.get('issuer')!r}, not {policy.issuer!r}"
+                )
+            validator = cls(
+                policy,
+                JWKSCache(
+                    metadata["jwks_uri"],
+                    http_client=client,
+                    owns_client=created_client,
+                    **jwks_options,
+                ),
+                introspection=introspection,
             )
-        return cls(
-            policy,
-            JWKSCache(metadata["jwks_uri"], http_client=client, **jwks_options),
-            introspection=introspection,
-        )
+            handed_off = True
+            return validator
+        finally:
+            if created_client and not handed_off:
+                await client.aclose()
 
     async def validate(self, token: str) -> Principal:
         policy = self.policy

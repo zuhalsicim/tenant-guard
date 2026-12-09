@@ -1,6 +1,9 @@
 # tenant-guard
 
 <p align="left">
+  <a href="https://github.com/marketplace/actions/postgres-rls-migration-guard">
+    <img src="https://img.shields.io/badge/GitHub%20Marketplace-Postgres%20RLS%20Migration%20Guard-blue?logo=github" alt="GitHub Marketplace" />
+  </a>
   <a href="https://github.com/zuhalsicim/tenant-guard/actions/workflows/ci.yml">
     <img src="https://github.com/zuhalsicim/tenant-guard/actions/workflows/ci.yml/badge.svg" alt="CI" />
   </a>

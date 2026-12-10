@@ -41,6 +41,21 @@ jobs:
         run: pre-commit run --hook-stage manual gitleaks-history --all-files
       - name: README figures match results/
         run: python -m scripts.results_report --check-readme
+      - name: Check license and Markdown metadata consistency
+        run: |
+          python - <<'PY'
+          import re
+          from pathlib import Path
+          lic = Path("LICENSE").read_text(encoding="utf-8")
+          assert len(lic) >= 10000 and "Apache License" in lic, "LICENSE stub or mismatch"
+          assert "Apache-2.0" in Path("pyproject.toml").read_text(encoding="utf-8")
+          readme = Path("README.md").read_text(encoding="utf-8")
+          assert not re.search(r"(?<![/_a-zA-Z])\b[Ll]icence\b", readme), "Use 'License' spelling"
+          for i, line in enumerate(readme.splitlines(), 1):
+              if line.strip().startswith("|"):
+                  for m in re.finditer(r"\$[^$]+\$", line):
+                      assert "|" not in m.group(0), f"Unescaped | in LaTeX table cell at README.md:{i}"
+          PY
 
   dependency-review:
     name: dependency review

@@ -345,7 +345,7 @@ For formal SQL semantics and optimizer verification in Lean 4, see [`sql-rewrite
 
 ## License
 
-MIT
+Apache-2.0. See [LICENSE](LICENSE).
 
 ## Related Verification & Scientific Computing Suites
 

@@ -27,7 +27,7 @@ python examples/audit_migration.py          # programmatic DDL generation + RLS 
 
 ![tenant-guard: 252 Live Cross-Tenant Attacks and Keycloak OIDC Verification](assets/rls_adversary_chart.png)
 
-## Where teams use this
+## What it is for
 
 - **Multi-tenant B2B APIs on FastAPI and PostgreSQL:** Enforce tenant scoping in both SQLAlchemy 2 async sessions (`do_orm_execute` + `before_flush`) and PostgreSQL `FORCE ROW LEVEL SECURITY` so raw `text()` queries, background jobs, and future endpoints cannot read or overwrite another customer's rows.
 - **Regulated healthcare and clinical gateways:** Derive `tenant_id` strictly from signed OIDC access tokens (Keycloak or any OIDC issuer, with optional RFC 7662 revocation introspection) rather than trusting client-supplied `X-Tenant-ID` headers.

@@ -54,7 +54,7 @@ test "$(curl -sf -H "Authorization: Bearer $BOB" localhost:8000/v1/usage | jq '.
 echo "--- metrics"
 METRICS=$(curl -sf localhost:8000/metrics)
 printf '%s\n' "$METRICS" | grep '^gateway_tokens_total'
-if printf '%s\n' "$METRICS" | grep -q 'tenant='; then
+if grep -q 'tenant=' <<<"$METRICS"; then
   echo "unexpected tenant label in /metrics" >&2
   exit 1
 fi

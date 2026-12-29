@@ -15,6 +15,8 @@ When application-layer SQLAlchemy filters are forgotten on raw SQL or opt-out en
   <a href="https://colab.research.google.com/github/zuhalsicim/tenant-guard/blob/main/notebooks/quickstart.ipynb">
     <img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open in Colab" />
   </a>
+  <a href="https://codecov.io/gh/zuhalsicim/tenant-guard"><img src="https://codecov.io/gh/zuhalsicim/tenant-guard/graph/badge.svg" alt="Codecov"></a>
+  <a href="https://codespaces.new/zuhalsicim/tenant-guard"><img src="https://img.shields.io/badge/Open_in-GitHub_Codespaces-black?logo=github" alt="Open in GitHub Codespaces"></a>
 </p>
 
 **Quick links:** [Project Page & Proof](https://zuhalsicimkaradavut.com/projects/tenant-guard/) · [Architecture](ARCHITECTURE.md) · [Plain-Language Explainer](EXPLAINER.md) · [Design Decisions](DECISIONS.md) · [Upstream MCP OAuth PR (ClickHouse #275)](https://github.com/ClickHouse/mcp-clickhouse/pull/275) · [Author](https://zuhalsicimkaradavut.com)
